@@ -33,8 +33,9 @@ enum Repr {
 
 fn inner(item: TokenStream) -> Result<TokenStream, MacroError> {
     let mut iter = item.into_iter().peekable();
-
     let mut repr = Repr::Rust;
+    let mut register_with: Option<String> = None;
+
     loop {
         if matches!(iter.peek(), Some(TT::Ident(ident))
                 if ["pub", "pub(crate)"].contains(&ident.to_string().as_str()))
@@ -42,7 +43,6 @@ fn inner(item: TokenStream) -> Result<TokenStream, MacroError> {
             let _ = iter.next();
             continue;
         }
-
         if matches!(iter.peek(), Some(TT::Punct(hashtag))
                 if hashtag.as_char() == '#')
         {
@@ -58,9 +58,27 @@ fn inner(item: TokenStream) -> Result<TokenStream, MacroError> {
                             let mut iter = repr_group.stream().into_iter();
                             match (iter.next(), iter.next()) {
                                 (Some(TT::Ident(c)), None) if c.to_string() == "C" => {
-                                    repr = Repr::C; // <= the thing I want to know
+                                    repr = Repr::C;
                                 }
                                 _ => {}
+                            }
+                        }
+
+                        (Some(TT::Ident(qs_ident)), Some(TT::Group(qs_group)), None)
+                            if qs_ident.to_string() == "quicksilver" =>
+                        {
+                            let mut it = qs_group.stream().into_iter().peekable();
+                            if matches!(it.peek(), Some(TT::Ident(k)) if k.to_string() == "register")
+                            {
+                                let _ = it.next();
+                                if matches!(it.peek(), Some(TT::Punct(p)) if p.as_char() == '=') {
+                                    let _ = it.next();
+                                    let mut path = String::new();
+                                    for tt in it {
+                                        path.push_str(&tt.to_string());
+                                    }
+                                    register_with = Some(path);
+                                }
                             }
                         }
                         _ => {}
@@ -80,7 +98,6 @@ fn inner(item: TokenStream) -> Result<TokenStream, MacroError> {
         iter.next(),
         iter.next(),
     ) {
-        // regular old struct or enum
         (
             Some(ref keyword @ TT::Ident(ref s)),
             Some(TT::Ident(name)),
@@ -89,20 +106,27 @@ fn inner(item: TokenStream) -> Result<TokenStream, MacroError> {
             None,
         ) => match s.to_string().as_str() {
             "struct" => {
-                let name = name.to_string();
+                let name_str = name.to_string();
                 let fields = parse_fields(fields.stream())?;
-                generate_struct_impl(name, fields)
+                let mut tokens = generate_struct_impl(name_str.clone(), fields)?;
+                if let Some(path) = &register_with {
+                    tokens = append_registration(tokens, path, &name_str);
+                }
+                Ok(tokens)
             }
             "enum" => {
-                let name = name.to_string();
-                match repr {
-                    Repr::Rust => generate_rust_enum_impl(name, fields.stream()),
-                    Repr::C => generate_c_enum_impl(name, fields.stream()),
+                let name_str = name.to_string();
+                let mut tokens = match repr {
+                    Repr::Rust => generate_rust_enum_impl(name_str.clone(), fields.stream())?,
+                    Repr::C => generate_c_enum_impl(name_str.clone(), fields.stream())?,
+                };
+                if let Some(path) = &register_with {
+                    tokens = append_registration(tokens, path, &name_str);
                 }
+                Ok(tokens)
             }
             other => error_single!(keyword, "Unknown keyword {other:?}"),
         },
-        // tuple struct
         (
             Some(TT::Ident(s)),
             Some(TT::Ident(name)),
@@ -111,14 +135,24 @@ fn inner(item: TokenStream) -> Result<TokenStream, MacroError> {
             None,
         ) => {
             assert_eq!("struct", s.to_string());
-            let name = name.to_string();
+            let name_str = name.to_string();
             let fields = parse_fields(fields.stream())?;
-            generate_struct_impl(name, fields)
+            let mut tokens = generate_struct_impl(name_str.clone(), fields)?;
+            if let Some(path) = &register_with {
+                tokens = append_registration(tokens, path, &name_str);
+            }
+            Ok(tokens)
         }
         other @ _ => {
             panic!("Unsupported struct shape.\n{other:?}")
         }
     }
+}
+
+fn append_registration(tokens: TokenStream, path: &str, name: &str) -> TokenStream {
+    let mut combined = tokens.to_string();
+    write!(combined, "\n::inventory::submit!({path}::<{name}>());\n").unwrap();
+    combined.parse().unwrap()
 }
 
 fn generate_struct_impl(name: String, fields: Vec<Field>) -> Result<TokenStream, MacroError> {
